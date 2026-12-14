@@ -3,6 +3,12 @@ members = ["noq", "noq-proto", "noq-udp", "bench", "perf", "fuzz"]
 default-members = ["noq", "noq-proto", "noq-udp", "bench", "perf"]
 resolver = "2"
 
+# Build the workspace against its own protocol and UDP crates. Consumers
+# select compatible versions from their own dependency graph.
+[patch.crates-io]
+noq-proto = { path = "noq-proto" }
+noq-udp = { path = "noq-udp" }
+
 [workspace.package]
 version = "1.4.0"
 rust-version = "1.88"
