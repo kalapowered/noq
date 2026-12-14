@@ -10,7 +10,10 @@ use proto::{Chunk, Chunks, ClosedStream, ConnectionError, ReadableError, StreamI
 use thiserror::Error;
 use tokio::io::ReadBuf;
 
-use crate::{VarInt, connection::ConnectionRef};
+use crate::{
+    VarInt,
+    connection::{ConnectionRef, WakeGuard},
+};
 
 /// A stream that can only be used to receive data
 ///
@@ -416,8 +419,8 @@ impl RecvStream {
         match status {
             ReadStatus::Readable(read) => Poll::Ready(Ok(Some(read))),
             ReadStatus::Finished(read) => {
-                conn.blocked_readers.remove(&self.stream);
                 self.all_data_read = true;
+                release_reader(conn, self.stream);
                 Poll::Ready(Ok(read))
             }
             ReadStatus::Failed(read, Blocked) => match read {
@@ -432,9 +435,9 @@ impl RecvStream {
             },
             ReadStatus::Failed(read, Reset(error_code)) => match read {
                 None => {
-                    conn.blocked_readers.remove(&self.stream);
                     self.all_data_read = true;
                     self.reset = Some(error_code);
+                    release_reader(conn, self.stream);
                     Poll::Ready(Err(ReadError::Reset(error_code)))
                 }
                 done => {
@@ -449,6 +452,14 @@ impl RecvStream {
     pub fn into_unordered(self) -> UnorderedRecvStream {
         UnorderedRecvStream { inner: self }
     }
+}
+
+// A cancelled read or reset watch may own the last reference to a task.
+// Its destructor can drop another stream and lock this connection again.
+fn release_reader(mut conn: WakeGuard<'_>, stream: StreamId) {
+    let reader = conn.blocked_readers.remove(&stream);
+    drop(conn);
+    drop(reader);
 }
 
 /// A stream that can be used to receive data out-of-order.

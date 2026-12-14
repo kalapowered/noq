@@ -1767,6 +1767,93 @@ async fn recv_stream_fin_releases_cancelled_reset_watch() {
     .expect("stream exchange timed out");
 }
 
+/// A watcher can release another stream when its last reference goes away.
+#[tokio::test]
+async fn recv_stream_unlocks_before_dropping_cancelled_watch() {
+    use std::sync::{atomic::AtomicBool, mpsc};
+    use std::task::Wake;
+
+    struct Watch {
+        release: mpsc::Sender<mpsc::Sender<()>>,
+        unlocked: Arc<AtomicBool>,
+        counter: Arc<WakeCounter>,
+    }
+
+    impl Wake for Watch {
+        fn wake(self: Arc<Self>) {
+            self.counter.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            // A second thread can acquire the connection lock on our behalf. A failed
+            // check must let the reader return instead of deadlocking the test itself.
+            let (done, wait) = mpsc::channel();
+            if self.release.send(done).is_ok() && wait.recv_timeout(Duration::from_secs(5)).is_ok()
+            {
+                self.unlocked.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let _guard = subscribe();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let factory = EndpointFactory::new();
+        let server = factory.endpoint("server");
+        let client = factory.endpoint("client");
+        let address = server.local_addr().unwrap();
+        let (accept, connect) = tokio::join!(
+            async { server.accept().await.unwrap().await.unwrap() },
+            client.connect(address, "localhost").unwrap()
+        );
+        let conn = connect.unwrap();
+        let (mut send, _response) = conn.open_bi().await.unwrap();
+        send.write_all(b"ok").await.unwrap();
+        send.finish().unwrap();
+        let (reply, mut recv) = accept.accept_bi().await.unwrap();
+        assert_eq!(send.stopped().await.unwrap(), None);
+
+        let (release, requests) = mpsc::channel::<mpsc::Sender<()>>();
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let counter = Arc::new(WakeCounter::default());
+        {
+            let waker = Waker::from(Arc::new(Watch {
+                release,
+                unlocked: unlocked.clone(),
+                counter: counter.clone(),
+            }));
+            let mut watch = pin!(recv.received_reset());
+            assert!(
+                watch
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        let worker = std::thread::spawn(move || {
+            if let Ok(done) = requests.recv_timeout(Duration::from_secs(10)) {
+                drop(reply);
+                let _ = done.send(());
+            }
+        });
+        let mut bytes = [0; 2];
+        recv.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ok");
+        assert_eq!(recv.read(&mut bytes).await.unwrap(), None);
+        let released_before_drop = unlocked.load(Ordering::SeqCst);
+        drop(recv);
+        worker.join().unwrap();
+        assert!(
+            released_before_drop,
+            "watcher released under the connection lock"
+        );
+        assert_eq!(counter.wakes(), 0);
+    })
+    .await
+    .expect("stream exchange timed out");
+}
+
 /// Test that dropping a `RecvStream` after cancelling a read and then
 /// explicitly `stop`ing it doesn't panic.
 #[tokio::test]
