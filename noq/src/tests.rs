@@ -1722,6 +1722,51 @@ async fn stream_drop_removes_blocked_reader() {
     }
 }
 
+/// A cancelled reset watch leaves its waker registered until the receiver reads the end.
+#[tokio::test]
+async fn recv_stream_fin_releases_cancelled_reset_watch() {
+    let _guard = subscribe();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let factory = EndpointFactory::new();
+        let server = factory.endpoint("server");
+        let client = factory.endpoint("client");
+        let address = server.local_addr().unwrap();
+        let (accept, connect) = tokio::join!(
+            async { server.accept().await.unwrap().await.unwrap() },
+            client.connect(address, "localhost").unwrap()
+        );
+        let conn = connect.unwrap();
+        let mut send = conn.open_uni().await.unwrap();
+        send.write_all(b"ok").await.unwrap();
+        send.finish().unwrap();
+        let mut recv = accept.accept_uni().await.unwrap();
+        // No further data or FIN can wake the watch after this acknowledgement.
+        assert_eq!(send.stopped().await.unwrap(), None);
+        let (waker, counter) = new_count_waker();
+        {
+            let mut watch = pin!(recv.received_reset());
+            assert!(
+                watch
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        drop(waker);
+        assert_eq!(Arc::strong_count(&counter), 2);
+        let mut bytes = [0; 2];
+        recv.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ok");
+        assert_eq!(recv.read(&mut bytes).await.unwrap(), None);
+        let refs = Arc::strong_count(&counter);
+        drop(recv);
+        assert_eq!(refs, 1, "FIN retained the reset watcher");
+        assert_eq!(counter.wakes(), 0);
+    })
+    .await
+    .expect("stream exchange timed out");
+}
+
 /// Test that dropping a `RecvStream` after cancelling a read and then
 /// explicitly `stop`ing it doesn't panic.
 #[tokio::test]

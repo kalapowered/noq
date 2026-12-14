@@ -416,6 +416,7 @@ impl RecvStream {
         match status {
             ReadStatus::Readable(read) => Poll::Ready(Ok(Some(read))),
             ReadStatus::Finished(read) => {
+                conn.blocked_readers.remove(&self.stream);
                 self.all_data_read = true;
                 Poll::Ready(Ok(read))
             }
@@ -431,6 +432,7 @@ impl RecvStream {
             },
             ReadStatus::Failed(read, Reset(error_code)) => match read {
                 None => {
+                    conn.blocked_readers.remove(&self.stream);
                     self.all_data_read = true;
                     self.reset = Some(error_code);
                     Poll::Ready(Err(ReadError::Reset(error_code)))
